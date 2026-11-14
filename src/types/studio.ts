@@ -165,3 +165,20 @@ export interface AiEditPlan {
   svgElements: AiEditSvgElement[];
 }
 
+export interface EditOverlayLayer {
+  id: string;
+  label: string;
+  category: "ai-object" | "cartoon" | "emoji" | "sticker";
+  src?: string;
+  emoji?: string;
+  x: number; // 0..100 percentage of canvas width
+  y: number; // 0..100 percentage of canvas height
+  widthPct: number; // base width % of canvas width
+  aspectRatio: number; // width / height
+  scale: number; // 0.25..2.5
+  rotation: number; // -180..180
+  flipH: boolean;
+  opacity: number; // 0.1..1
+}
+
+

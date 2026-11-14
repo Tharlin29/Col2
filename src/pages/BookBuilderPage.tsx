@@ -257,6 +257,7 @@ export function BookBuilderPage({
         triggerBlobDownload(blob, `${safeName}-${selectedPhotos.length}pages-fullres.zip`);
       }
     } catch (err) {
+      console.error("Book export failed:", err);
       setErrorMsg(err instanceof Error ? err.message : "Book export failed.");
     } finally {
       setExportingType(null);

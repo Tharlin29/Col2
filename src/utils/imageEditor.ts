@@ -1,4 +1,4 @@
-import { AiEditColoringConfig, AiEditPlan, FontOption, PhotoAdjustments, TextLayer } from "../types/studio";
+import { AiEditColoringConfig, AiEditPlan, EditOverlayLayer, FontOption, PhotoAdjustments, TextLayer } from "../types/studio";
 import { applyDpiToPngDataUrl } from "./exportTools";
 import { getColoringDimensions } from "./proceduralArt";
 
@@ -644,5 +644,432 @@ export async function renderAiEditedPhoto(
   const dpiPng = await applyDpiToPngDataUrl(rawPng, coloringConfig!.dpi);
   return { dataUrl: dpiPng, width: outW, height: outH };
 }
+
+export interface StageImageRect {
+  dx: number;
+  dy: number;
+  drawW: number;
+  drawH: number;
+}
+
+export async function renderAiBaseStage(
+  originalSrc: string,
+  plan: AiEditPlan | null,
+  coloringConfig: AiEditColoringConfig
+): Promise<{
+  baseDataUrl: string;
+  width: number;
+  height: number;
+  imageRect: StageImageRect;
+}> {
+  const img = await loadImage(originalSrc);
+  const w = img.naturalWidth || 1200;
+  const h = img.naturalHeight || 900;
+
+  // Step 1: Render base photo + colorGrading + recolorRegions + eraseRegions on w x h
+  const canvas = document.createElement("canvas");
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) throw new Error("Canvas context unavailable");
+
+  const isColoring = coloringConfig.enabled;
+  const cg = plan?.colorGrading || {
+    brightness: 100,
+    contrast: 100,
+    saturation: 100,
+    warmth: 0,
+    vignette: 0,
+  };
+
+  const brightness = isColoring ? 100 : cg.brightness ?? 100;
+  const contrast = isColoring ? cg.contrast ?? 105 : cg.contrast ?? 100;
+  const saturation = isColoring ? 0 : cg.saturation ?? 100;
+  const warmth = isColoring ? 0 : cg.warmth ?? 0;
+  const sepia = warmth > 0 ? warmth * 0.55 : 0;
+  const hue = warmth < 0 ? warmth * 0.45 : 0;
+
+  ctx.save();
+  ctx.filter = `brightness(${brightness}%) contrast(${contrast}%) saturate(${saturation}%) sepia(${sepia}%) hue-rotate(${hue}deg)`;
+  ctx.drawImage(img, 0, 0, w, h);
+  ctx.restore();
+
+  if (plan && !isColoring && cg.tintColor && (cg.tintOpacity ?? 0) > 0) {
+    ctx.save();
+    ctx.globalCompositeOperation = "soft-light";
+    ctx.globalAlpha = Math.min(0.45, cg.tintOpacity ?? 0);
+    ctx.fillStyle = cg.tintColor;
+    ctx.fillRect(0, 0, w, h);
+    ctx.restore();
+  }
+
+  for (const region of plan?.recolorRegions || []) {
+    const regionAlpha = Math.max(0, Math.min(1, region.opacity ?? 0.75));
+    if (regionAlpha <= 0 || !region.targetColor) continue;
+    const maskCanvas = document.createElement("canvas");
+    maskCanvas.width = w;
+    maskCanvas.height = h;
+    const mCtx = maskCanvas.getContext("2d");
+    const colorCanvas = document.createElement("canvas");
+    colorCanvas.width = w;
+    colorCanvas.height = h;
+    const cCtx = colorCanvas.getContext("2d");
+    if (!mCtx || !cCtx) continue;
+
+    const featherPx = Math.max(0, ((region.feather ?? 24) / 1000) * Math.min(w, h));
+    mCtx.save();
+    if (featherPx > 0) mCtx.filter = `blur(${featherPx}px)`;
+    mCtx.fillStyle = "#ffffff";
+    mCtx.scale(w / 1000, h / 1000);
+    mCtx.beginPath();
+    if (region.shape === "ellipse") {
+      mCtx.ellipse(region.cx ?? 500, region.cy ?? 500, Math.max(4, region.rx ?? 120), Math.max(4, region.ry ?? 120), 0, 0, Math.PI * 2);
+    } else if (region.shape === "rect") {
+      mCtx.rect(region.x ?? 350, region.y ?? 350, Math.max(4, region.width ?? 300), Math.max(4, region.height ?? 300));
+    } else if (region.shape === "polygon" && region.points && region.points.length >= 3) {
+      mCtx.moveTo(region.points[0].x, region.points[0].y);
+      for (let i = 1; i < region.points.length; i++) mCtx.lineTo(region.points[i].x, region.points[i].y);
+      mCtx.closePath();
+    }
+    mCtx.fill();
+    mCtx.restore();
+
+    cCtx.fillStyle = region.targetColor;
+    cCtx.fillRect(0, 0, w, h);
+    cCtx.globalCompositeOperation = "destination-in";
+    cCtx.drawImage(maskCanvas, 0, 0);
+
+    ctx.save();
+    ctx.globalCompositeOperation = region.blendMode || "color";
+    ctx.globalAlpha = regionAlpha;
+    ctx.drawImage(colorCanvas, 0, 0);
+    ctx.restore();
+  }
+
+  for (const erase of plan?.eraseRegions || []) {
+    const featherPx = Math.max(0, ((erase.feather ?? 12) / 1000) * Math.min(w, h));
+    ctx.save();
+    if (featherPx > 0) ctx.filter = `blur(${featherPx}px)`;
+    ctx.fillStyle = erase.fillColor || "#FFFFFF";
+    ctx.scale(w / 1000, h / 1000);
+    ctx.beginPath();
+    if (erase.shape === "ellipse") {
+      ctx.ellipse(erase.cx ?? 500, erase.cy ?? 640, Math.max(4, erase.rx ?? 180), Math.max(4, erase.ry ?? 200), 0, 0, Math.PI * 2);
+    } else if (erase.shape === "rect") {
+      ctx.rect(erase.x ?? 320, erase.y ?? 440, Math.max(4, erase.width ?? 360), Math.max(4, erase.height ?? 400));
+    } else if (erase.shape === "polygon" && erase.points && erase.points.length >= 3) {
+      ctx.moveTo(erase.points[0].x, erase.points[0].y);
+      for (let i = 1; i < erase.points.length; i++) ctx.lineTo(erase.points[i].x, erase.points[i].y);
+      ctx.closePath();
+    }
+    ctx.fill();
+    ctx.restore();
+  }
+
+  if (!isColoring) {
+    return {
+      baseDataUrl: canvas.toDataURL("image/png"),
+      width: w,
+      height: h,
+      imageRect: { dx: 0, dy: 0, drawW: w, drawH: h },
+    };
+  }
+
+  const dims = getColoringDimensions(coloringConfig.pageSize, coloringConfig.dpi);
+  const outW = dims.width;
+  const outH = dims.height;
+
+  const outCanvas = document.createElement("canvas");
+  outCanvas.width = outW;
+  outCanvas.height = outH;
+  const outCtx = outCanvas.getContext("2d");
+  if (!outCtx) throw new Error("Output canvas unavailable");
+
+  outCtx.fillStyle = "#FFFFFF";
+  outCtx.fillRect(0, 0, outW, outH);
+
+  const margin = Math.round(Math.min(outW, outH) * 0.035);
+  const availW = outW - margin * 2;
+  const availH = outH - margin * 2;
+  const scale = Math.min(availW / w, availH / h);
+  const drawW = Math.round(w * scale);
+  const drawH = Math.round(h * scale);
+  const dx = Math.round((outW - drawW) / 2);
+  const dy = Math.round((outH - drawH) / 2);
+
+  outCtx.drawImage(canvas, dx, dy, drawW, drawH);
+
+  return {
+    baseDataUrl: outCanvas.toDataURL("image/png"),
+    width: outW,
+    height: outH,
+    imageRect: { dx, dy, drawW, drawH },
+  };
+}
+
+function trimTransparentCanvasBounds(
+  srcCanvas: HTMLCanvasElement
+): { dataUrl: string; minX: number; minY: number; boxW: number; boxH: number } | null {
+  const ctx = srcCanvas.getContext("2d");
+  if (!ctx) return null;
+  const cw = srcCanvas.width;
+  const ch = srcCanvas.height;
+  const imgData = ctx.getImageData(0, 0, cw, ch).data;
+
+  let minX = cw;
+  let minY = ch;
+  let maxX = -1;
+  let maxY = -1;
+
+  for (let y = 0; y < ch; y++) {
+    for (let x = 0; x < cw; x++) {
+      const alpha = imgData[(y * cw + x) * 4 + 3];
+      if (alpha > 8) {
+        if (x < minX) minX = x;
+        if (y < minY) minY = y;
+        if (x > maxX) maxX = x;
+        if (y > maxY) maxY = y;
+      }
+    }
+  }
+
+  if (maxX < minX || maxY < minY) return null;
+
+  const pad = 6;
+  const sx = Math.max(0, minX - pad);
+  const sy = Math.max(0, minY - pad);
+  const ex = Math.min(cw - 1, maxX + pad);
+  const ey = Math.min(ch - 1, maxY + pad);
+  const boxW = Math.max(1, ex - sx + 1);
+  const boxH = Math.max(1, ey - sy + 1);
+
+  const crop = document.createElement("canvas");
+  crop.width = boxW;
+  crop.height = boxH;
+  const cCtx = crop.getContext("2d");
+  if (!cCtx) return null;
+  cCtx.drawImage(srcCanvas, sx, sy, boxW, boxH, 0, 0, boxW, boxH);
+
+  return { dataUrl: crop.toDataURL("image/png"), minX: sx, minY: sy, boxW, boxH };
+}
+
+export async function extractAiOverlayLayers(
+  plan: AiEditPlan,
+  outW: number,
+  outH: number,
+  imageRect: StageImageRect,
+  labelHint: string
+): Promise<EditOverlayLayer[]> {
+  const extracted: EditOverlayLayer[] = [];
+  const sampleSize = 1000;
+
+  if (plan.clothingSvg && plan.clothingSvg.trim()) {
+    try {
+      const svgImg = await loadSvgImage(plan.clothingSvg);
+      const canvas = document.createElement("canvas");
+      canvas.width = sampleSize;
+      canvas.height = sampleSize;
+      const ctx = canvas.getContext("2d");
+      if (ctx) {
+        ctx.drawImage(svgImg, 0, 0, sampleSize, sampleSize);
+        const trimmed = trimTransparentCanvasBounds(canvas);
+        if (trimmed) {
+          const normCx = (trimmed.minX + trimmed.boxW / 2) / sampleSize;
+          const normCy = (trimmed.minY + trimmed.boxH / 2) / sampleSize;
+          const normW = trimmed.boxW / sampleSize;
+          const normH = trimmed.boxH / sampleSize;
+
+          const stageX = ((imageRect.dx + normCx * imageRect.drawW) / outW) * 100;
+          const stageY = ((imageRect.dy + normCy * imageRect.drawH) / outH) * 100;
+          const widthPct = ((normW * imageRect.drawW) / outW) * 100;
+          const realW = normW * imageRect.drawW;
+          const realH = Math.max(1, normH * imageRect.drawH);
+
+          extracted.push({
+            id: `ai-layer-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            label: labelHint.slice(0, 28) || "AI Object",
+            category: "ai-object",
+            src: trimmed.dataUrl,
+            x: Math.max(5, Math.min(95, stageX)),
+            y: Math.max(5, Math.min(95, stageY)),
+            widthPct: Math.max(5, Math.min(92, widthPct)),
+            aspectRatio: realW / realH,
+            scale: 1,
+            rotation: 0,
+            flipH: false,
+            opacity: 1,
+          });
+        }
+      }
+    } catch {
+      // Ignore invalid SVG
+    }
+  }
+
+  if (plan.svgElements && plan.svgElements.length > 0) {
+    const canvas = document.createElement("canvas");
+    canvas.width = sampleSize;
+    canvas.height = sampleSize;
+    const ctx = canvas.getContext("2d");
+    if (ctx) {
+      for (const el of plan.svgElements) {
+        ctx.save();
+        ctx.globalAlpha = el.opacity ?? 1;
+        ctx.lineCap = "round";
+        ctx.lineJoin = "round";
+        const hasFill = Boolean(el.fill && el.fill !== "none" && el.fill !== "transparent");
+        const hasStroke = Boolean(el.stroke && el.stroke !== "none" && el.stroke !== "transparent");
+        if (hasFill) ctx.fillStyle = el.fill!;
+        if (hasStroke) {
+          ctx.strokeStyle = el.stroke!;
+          ctx.lineWidth = el.strokeWidth ?? 4;
+        }
+        if (el.type === "path" && el.d) {
+          const path2d = new Path2D(el.d);
+          if (hasFill) ctx.fill(path2d);
+          if (hasStroke) ctx.stroke(path2d);
+        } else {
+          ctx.beginPath();
+          if (el.type === "circle") {
+            ctx.arc(el.cx ?? 500, el.cy ?? 500, Math.max(1, el.r ?? 12), 0, Math.PI * 2);
+          } else if (el.type === "ellipse") {
+            ctx.ellipse(el.cx ?? 500, el.cy ?? 500, Math.max(1, el.rx ?? 20), Math.max(1, el.ry ?? 14), 0, 0, Math.PI * 2);
+          } else if (el.type === "rect") {
+            ctx.rect(el.x ?? 450, el.y ?? 450, el.width ?? 100, el.height ?? 100);
+          } else if (el.type === "line") {
+            ctx.moveTo(el.x1 ?? 100, el.y1 ?? 500);
+            ctx.lineTo(el.x2 ?? 900, el.y2 ?? 500);
+            ctx.strokeStyle = hasStroke ? el.stroke! : hasFill ? el.fill! : "#000000";
+            ctx.lineWidth = el.strokeWidth ?? 5;
+            ctx.stroke();
+            ctx.restore();
+            continue;
+          } else if (el.type === "polygon" && el.points) {
+            const nums = el.points.trim().split(/[\s,]+/).map(Number).filter((n) => !Number.isNaN(n));
+            if (nums.length >= 4) {
+              ctx.moveTo(nums[0], nums[1]);
+              for (let i = 2; i < nums.length - 1; i += 2) ctx.lineTo(nums[i], nums[i + 1]);
+              ctx.closePath();
+            }
+          }
+          if (hasFill) ctx.fill();
+          if (hasStroke) ctx.stroke();
+        }
+        ctx.restore();
+      }
+
+      const trimmed = trimTransparentCanvasBounds(canvas);
+      if (trimmed) {
+        const normCx = (trimmed.minX + trimmed.boxW / 2) / sampleSize;
+        const normCy = (trimmed.minY + trimmed.boxH / 2) / sampleSize;
+        const normW = trimmed.boxW / sampleSize;
+        const normH = trimmed.boxH / sampleSize;
+
+        const stageX = ((imageRect.dx + normCx * imageRect.drawW) / outW) * 100;
+        const stageY = ((imageRect.dy + normCy * imageRect.drawH) / outH) * 100;
+        const widthPct = ((normW * imageRect.drawW) / outW) * 100;
+        const realW = normW * imageRect.drawW;
+        const realH = Math.max(1, normH * imageRect.drawH);
+
+        extracted.push({
+          id: `ai-el-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          label: `${labelHint.slice(0, 22) || "AI Detail"}`,
+          category: "ai-object",
+          src: trimmed.dataUrl,
+          x: Math.max(4, Math.min(96, stageX)),
+          y: Math.max(4, Math.min(96, stageY)),
+          widthPct: Math.max(3, Math.min(92, widthPct)),
+          aspectRatio: realW / realH,
+          scale: 1,
+          rotation: 0,
+          flipH: false,
+          opacity: 1,
+        });
+      }
+    }
+  }
+
+  return extracted;
+}
+
+export async function renderStageCompositeWithLayers(
+  baseDataUrl: string,
+  width: number,
+  height: number,
+  layers: EditOverlayLayer[],
+  coloringConfig: AiEditColoringConfig
+): Promise<{ dataUrl: string; width: number; height: number }> {
+  const baseImg = await loadImage(baseDataUrl);
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) throw new Error("Canvas context unavailable");
+
+  if (coloringConfig.enabled) {
+    ctx.fillStyle = "#FFFFFF";
+    ctx.fillRect(0, 0, width, height);
+  }
+  ctx.drawImage(baseImg, 0, 0, width, height);
+
+  for (const layer of layers) {
+    const cx = (layer.x / 100) * width;
+    const cy = (layer.y / 100) * height;
+    const drawW = (layer.widthPct / 100) * width * layer.scale;
+    const drawH = drawW / Math.max(0.1, layer.aspectRatio);
+
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.rotate((layer.rotation * Math.PI) / 180);
+    ctx.scale(layer.flipH ? -1 : 1, 1);
+    ctx.globalAlpha = Math.max(0.05, Math.min(1, layer.opacity));
+
+    if (layer.src) {
+      try {
+        const lImg = await loadImage(layer.src);
+        ctx.drawImage(lImg, -drawW / 2, -drawH / 2, drawW, drawH);
+      } catch {
+        // Skip broken layer image
+      }
+    } else if (layer.emoji) {
+      const fontSize = Math.max(24, Math.round(drawW * 0.85));
+      ctx.font = `${fontSize}px "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", sans-serif`;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(layer.emoji, 0, 0);
+    }
+    ctx.restore();
+  }
+
+  if (coloringConfig.enabled) {
+    const imageData = ctx.getImageData(0, 0, width, height);
+    const data = imageData.data;
+    if (coloringConfig.colorMode === "bw") {
+      for (let i = 0; i < data.length; i += 4) {
+        const lum = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+        const v = lum < 175 ? 0 : 255;
+        data[i] = v;
+        data[i + 1] = v;
+        data[i + 2] = v;
+        data[i + 3] = 255;
+      }
+    } else {
+      for (let i = 0; i < data.length; i += 4) {
+        const lum = Math.round(0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2]);
+        data[i] = lum;
+        data[i + 1] = lum;
+        data[i + 2] = lum;
+        data[i + 3] = 255;
+      }
+    }
+    ctx.putImageData(imageData, 0, 0);
+    const rawPng = canvas.toDataURL("image/png");
+    const dpiPng = await applyDpiToPngDataUrl(rawPng, coloringConfig.dpi);
+    return { dataUrl: dpiPng, width, height };
+  }
+
+  return { dataUrl: canvas.toDataURL("image/png"), width, height };
+}
+
 
 
